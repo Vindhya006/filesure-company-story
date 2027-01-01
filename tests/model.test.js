@@ -1,0 +1,24 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {buildStory,parseDate,parseFY,MAX_RECORDS} from '../src/model.js';
+const raw=JSON.parse(readFileSync(new URL('../data/filings.json',import.meta.url),'utf8'));
+const account=(id,fy,date,revenue,profit,unit='lakhs',note)=>({id,form:'Accounts',filed:date,financial_year:fy,unit,revenue,profit,note});
+const dataset=filings=>({company:'Sample Company',filings});
+test('supplied record counts, one duplicate and no source mutation',()=>{
+ const before=JSON.stringify(raw), s=buildStory(raw);assert.equal(s.rawCount,19);assert.equal(s.records.length,18);assert.equal(s.duplicateCount,1);assert.equal(JSON.stringify(raw),before);
+});
+test('dates validate and both date formats normalize',()=>{assert.equal(parseDate('29/10/2019'),'2019-10-29');assert.equal(parseDate('2024-02-29'),'2024-02-29');assert.equal(parseDate('2023-02-29'),null);assert.equal(parseDate('2025-02-31'),null);assert.equal(parseDate('2024-13-01'),null);assert.equal(parseDate('garbage'),null);});
+test('FY parser accepts adjacent years and rejects invalid FY',()=>{assert.equal(parseFY('2016-17'),2016);assert.equal(parseFY('2016-2017'),2016);assert.equal(parseFY('1999-00'),1999);assert.equal(parseFY('2023-25'),null);});
+test('normalizes mixed units and negative profit accurately',()=>{const s=buildStory(raw);assert.equal(s.years.length,9);assert.ok(Math.abs(s.years[0].revenue-18.4)<1e-9);assert.ok(Math.abs(s.years[0].profit+3.1)<1e-9);assert.equal(s.years.find(y=>y.label==='2022-23').revenue,638);assert.equal(s.years.find(y=>y.label==='2022-23').profit,54);assert.equal(s.lossYears,2);});
+test('missing year stays null, never zero',()=>{const y=buildStory(raw).years.find(y=>y.label==='2020-21');assert.equal(y.status,'missing');assert.equal(y.revenue,null);assert.equal(y.profit,null);});
+test('revised accounts win while original remains in timeline',()=>{const s=buildStory(raw),y=s.years.find(y=>y.label==='2021-22');assert.equal(y.id,'S1171');assert.equal(y.revenue,412.9);assert.equal(y.profit,29.8);assert.equal(s.calendar.flatMap(g=>g.events).find(r=>r.id==='S1166').status,'Superseded');});
+test('loan chronology warning retains both supplied dates',()=>{const s=buildStory(raw),i=s.issues.find(i=>i.type==='loan-order');assert.deepEqual(i.ids,['S1190','S1102']);assert.equal(s.records.find(r=>r.id==='S1190').date,'2019-06-30');});
+test('suspicious FY remains as filed and growth withheld',()=>{const s=buildStory(raw),y=s.years.find(y=>y.label==='2023-24');assert.equal(y.status,'suspect');assert.equal(y.revenue,8.91);assert.equal(y.profit,.77);assert.equal(s.yoy,null);assert.equal(s.latest.revenue,1124.6);assert.equal(s.latest.profit,102.3);});
+test('all deliberate issues are surfaced',()=>{const types=buildStory(raw).issues.map(i=>i.type);for(const t of ['date-format','duplicate','ordering','units','missing-fy','revision','loan-order','outlier'])assert.ok(types.includes(t),t);});
+test('handles empty dataset and invalid shape',()=>{const s=buildStory(dataset([]));assert.equal(s.records.length,0);assert.equal(s.latest,null);assert.deepEqual(s.years,[]);for(const bad of [null,[],{},dataset(null),{company:'',filings:[]}])assert.throws(()=>buildStory(bad));});
+test('invalid records, date, and financial values do not crash',()=>{const s=buildStory(dataset([null,{id:'bad',form:'Accounts',filed:'2024-02-30'},account('a','2023-24','2024-10-30',25,'oops','unknown')]));assert.equal(s.invalidCount,2);assert.equal(s.years[0].revenue,null);assert.equal(s.years[0].profit,null);assert.ok(s.issues.some(i=>i.type==='financial-invalid'));});
+test('same ID with distinct data not silently deduplicated',()=>{const s=buildStory(dataset([account('a','2023-24','2024-10-30',100,10),account('a','2023-24','2024-10-30',101,11)]));assert.equal(s.records.length,2);assert.equal(s.duplicateCount,0);assert.equal(s.years[0].revenue,null);assert.ok(s.issues.some(i=>i.type==='id-conflict'));});
+test('true zero and negative profit are valid values',()=>{const s=buildStory(dataset([account('a','2023-24','2024-10-30',0,-5)]));assert.equal(s.years[0].revenue,0);assert.equal(s.years[0].profit,-5);});
+test('handles large dataset and clearly rejects overflow',()=>{const rows=Array.from({length:10000},(_,i)=>({id:'ID'+i,form:'Other',filed:'2024-01-01'}));assert.equal(buildStory(dataset(rows)).records.length,10000);assert.throws(()=>buildStory(dataset(Array(MAX_RECORDS+1).fill({}))),/supports up to/);});
+test('chronological sorting is based on dates not input order',()=>{const s=buildStory(raw);assert.ok(s.records.every((r,i)=>!i||r.date>=s.records[i-1].date));});
